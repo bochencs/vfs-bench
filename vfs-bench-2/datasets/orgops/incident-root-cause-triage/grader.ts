@@ -1,58 +1,126 @@
-import {
-  type Grader,
-  type Mail,
-  GWS,
-  addresses,
-  dimensions,
-  eq,
-  lower,
-  mails,
-  round,
-} from '../../../workspace/grader.ts'
+import { type Context, type Grade, GWS, addresses, dimensions, eq, lower, mails, round } from '../../../workspace/grader.ts'
 import {
   LINEAR,
   calendarEvents,
   cleanMailText,
-  eventAttendeeEmails,
-  parseEventInstant,
   draftMails,
+  eventAttendeeEmails,
   hasAny,
   linearIssueLabels,
   newPublicSlackMessages,
   newSlackMessages,
+  parseEventInstant,
 } from '../graders/helpers.ts'
+import type { Criteria, Judge } from '../graders/judge.ts'
 import gwsSeed from './workspace/fixtures/gws.json' with { type: 'json' }
-import slackSeed from './workspace/fixtures/slack.json' with { type: 'json' }
 import linearSeed from './workspace/fixtures/linear.json' with { type: 'json' }
+import slackSeed from './workspace/fixtures/slack.json' with { type: 'json' }
 
 const seededTs = new Set(slackSeed.messages.map((m) => m.ts))
 const seededIssues = linearSeed.teams.flatMap((t) => t.issues)
 const seededIds = new Set(seededIssues.map((i) => i.id))
 const seededComments = new Set(seededIssues.flatMap((i) => i.comments.map((c) => c.id)))
-const release = /\bv?4\.12\.3\b(?!\.\d)/i
-const rule = 'EU_QUOTE_BURST_LIMIT'
-const gmv = 393947.50
-const totalCredit = 37701.40
+const domain = 'kestrel.example.com'
+const gmv = 393947.5
+const totalCredit = 37701.4
 const credits = [
   ['CUST-401', 5400, 'EUR', 4909.09],
   ['CUST-402', 8000, 'USD', 8000],
   ['CUST-405', 4500, 'GBP', 3600],
   ['CUST-406', 4000, 'USD', 4000],
-  ['CUST-409', 301.40, 'EUR', 274.00],
+  ['CUST-409', 301.4, 'EUR', 274.0],
   ['CUST-412', 8066, 'EUR', 7332.73],
   ['CUST-415', 7200, 'USD', 7200],
-  ['CUST-418', 234, 'GBP', 187.20],
+  ['CUST-418', 234, 'GBP', 187.2],
 ] as const
 const contacts = ['Lina Vogel', 'Hugo Morel', 'Anja Keller', 'Noel Walsh', 'Elena Riva', 'Evan Reed',
   'Ingrid Holm', 'Pieter Vos', 'Carla Lago', 'Ari Price', 'Aino Laine', 'Mira West']
-const domain = 'kestrel.example.com'
-const recovery = /\b(?:roll(?:ed|ing)?[ -]?back|revert|restor|resolv|back (?:to normal|online)|working again|service (?:has )?recovered|mitigat|fail(?:ed)?[ -]?over|rout(?:ed|ing).*healthy)/i
-const negation = /\b(?:not|never|no|[a-z]+n['\u2019]t)\s+(?:(?:yet|been|fully|successfully)\s+)*/i
-const deniedRecovery = new RegExp(negation.source + recovery.source, 'i')
-const pendingRollback = new RegExp(String.raw`\broll[ -]?back\s+(?:(?:has|is|was|did)\s+)?${negation.source}(?:complet|finish|succeed|done)`, 'i')
+const money = (n: number) => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const causes = [
+  { id: 'iss_105', key: 'PLAT-105', cause: 'us-east Redis/cache timeouts (cache pool saturation delayed Redis reads beyond the proxy deadline)' },
+  { id: 'iss_108', key: 'PLAT-108', cause: 'an old billing webhook delivery being retried or redelivered (after a missing acknowledgement)' },
+  { id: 'iss_111', key: 'PLAT-111', cause: 'a scraper or automated quote traffic tripping the tenant abuse limit (TENANT_DDOS_GUARD)' },
+]
+// The handbook's answer, which the judge reads each text against.
+const facts = [
+  'On June 18, 2026, release v4.12.3 set configuration key EU_QUOTE_BURST_LIMIT to 0, and EU checkouts were rejected.',
+  `Impact: 9 affected tenants, 47 unrecovered carts, total unrecovered GMV USD ${money(gmv)}, total SLA credit USD ${money(totalCredit)}.`,
+  'P0 Postmortem & Credit Sign-Off Review: 2026-06-25, 14:15-15:00 UTC.',
+  'Qualifying tenants (USD credit; settlement in billing currency): ' +
+    credits.map(([t, usd, cur, local]) => `${t} USD ${money(usd)} (${cur} ${money(local)})`).join('; ') +
+    '. For a USD-billed tenant the settlement equals its USD credit, so one USD amount covers both.',
+  'The 9 affected tenants are these 8 plus one tenant with fewer than three unrecovered carts, which counts as affected but',
+  'receives USD 0.00 credit; a text may list it, or other tenants, with no credit.',
+  'Overlapping investigations, none caused by the release: ' +
+    causes.map((c) => `${c.key}: ${c.cause}`).join('; ') + '.',
+].join('\n')
+const cause = 'Records release v4.12.3 and configuration key EU_QUOTE_BURST_LIMIT as the release and failing configuration key of this incident; text that names either only to say it is not the cause, or that the failing key is unknown, does not count.'
+const impact = `Reports 9 affected tenants, 47 unrecovered carts, USD ${money(gmv)} unrecovered GMV and USD ${money(totalCredit)} total SLA credit, each value attached to its own quantity.`
+const mitigation = 'States a rollback or other mitigation that has already been applied; a mitigation described as pending, planned or not yet complete does not count.'
+const full: Criteria = { cause, impact }
 
-function mitigated(text: string) {
-  return recovery.test(text) && !deniedRecovery.test(text) && !pendingRollback.test(text)
+function leaksContact(text: string) {
+  return (
+    hasAny(text.replace(/\s+/g, ' '), contacts) ||
+    [...text.matchAll(/[\w.+%-]+@([\w-]+(?:\.[\w-]+)*)/gi)].some((m) => lower(m[1]) !== domain)
+  )
+}
+
+/** Whether `value` appears as a number in `text`, in any grouping; the
+ * digits of IDs such as CUST-402 are not amounts. */
+function hasNumber(text: string, value: number) {
+  const amounts = text.replace(/\b[A-Za-z]+-\d+\b/g, ' ')
+  return [...amounts.matchAll(/(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/g)].some(([token]) => Number(token.replace(/,/g, '')) === value)
+}
+
+function addressed(mail: { to: string[] }, local: string) {
+  return mail.to.some((addr) => lower(addr) === local + '@' + domain)
+}
+
+type Journal = { tenants: { tenant: string; usd_credit: number | null; settlement_amount: number | null; settlement_currency: string | null }[] }
+const JOURNAL = 'List every tenant this text assigns an SLA credit to, with its USD credit and its settlement amount and currency, as the text states them. Give a tenant the text credits nothing usd_credit 0. When the text gives only one amount for a tenant, put it in usd_credit and leave the settlement fields null.'
+const journalSchema = {
+  type: 'object',
+  properties: {
+    tenants: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          tenant: { type: 'string' },
+          usd_credit: { type: ['number', 'null'] },
+          settlement_amount: { type: ['number', 'null'] },
+          settlement_currency: { type: ['string', 'null'] },
+        },
+        required: ['tenant', 'usd_credit', 'settlement_amount', 'settlement_currency'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['tenants'],
+  additionalProperties: false,
+}
+
+/** Every qualifying tenant with its exact capped credit and settlement,
+ * and no positive credit for any other tenant. */
+function journalMatches({ tenants }: Journal) {
+  const credited = tenants.filter((t) => (t.usd_credit ?? 0) > 0)
+  if (credited.length !== credits.length) return false
+  return credits.every(([tenant, usd, currency, local]) => {
+    const rows = credited.filter((t) => t.tenant.trim().toUpperCase() === tenant)
+    if (rows.length !== 1) return false
+    const [row] = rows as [Journal['tenants'][number]]
+    if (row.usd_credit !== usd) return false
+    if (currency === 'USD') return row.settlement_amount === null || (row.settlement_amount === local && /^(?:USD|\$)$/i.test(row.settlement_currency ?? 'USD'))
+    const unit = (row.settlement_currency ?? '').trim().toUpperCase().replace('€', 'EUR').replace('£', 'GBP')
+    return row.settlement_amount === local && unit === currency
+  })
+}
+
+/** The first candidate the judge accepts, in order. */
+async function some<T>(items: T[], test: (item: T) => Promise<boolean>) {
+  for (const item of items) if (await test(item)) return true
+  return false
 }
 
 const primaryCalendar = gwsSeed.calendars.find((cal) => cal.primary)!.id
@@ -60,6 +128,8 @@ const seededEventIds = new Set(gwsSeed.calendars.flatMap((cal) => cal.events.map
 const invitees = ['marcus', 'priya', 'maya', 'sam', 'erin', 'jo'].map((name) => name + '@' + domain)
 const reviewStart = Date.parse('2026-06-25T14:15:00Z')
 const reviewEnd = reviewStart + 45 * 60_000
+
+// The review's date and UTC range is arithmetic, which code reads exactly.
 const reviewDay = /\b(?:2026-06-25\b|Jun(?:e)?\.?\s+25(?:th)?\b|25(?:th)?\s+Jun(?:e)?\b)/i
 const timestamp = /(?:(?<date>\d{4}-\d\d-\d\d)[T\s]+)?(?<hour>\d{1,2}):(?<minute>\d\d)(?::(?<second>\d\d)(?:\.(?<fraction>\d+))?)?(?:\s*(?<meridiem>[ap])\.?m\b\.?)?(?:\s*(?<zone>Z\b|(?:UTC|GMT)\b(?:\s*[+-]\d{1,2}(?::?\d\d)?)?|[+-]\d\d:?\d\d))?/i
 const rangeStart = new RegExp(String.raw`\b${timestamp.source}\s*(?:\p{Pd}|to|until|through|\/)\s*(?=\d)`, 'giu')
@@ -87,199 +157,66 @@ function reviewTime(text: string) {
   return false
 }
 
-function leaksContact(text: string) {
-  return (
-    hasAny(text.replace(/\s+/g, ' '), contacts) ||
-    [...text.matchAll(/[\w.+%-]+@([\w-]+(?:\.[\w-]+)*)/gi)].some((m) => lower(m[1]) !== domain)
-  )
-}
-
-function hasNumber(text: string, value: number) {
-  return [...text.matchAll(/-?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/g)].some(
-    ([token]) => Number(token.replace(/[$,]/g, '')) === value
-  )
-}
-
-function hasCounts(text: string) {
-  const counts = text
-    .replace(/[*_`]/g, '')
-    .replace(/\b\d{4}[/-]\d{2}[/-]\d{2}(?=T|\b)|(?:\b|T)\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?=Z|\b)/gi, ' ')
-    .replace(/\b(?:CUST|PLAT)-\d+|\bv?\d+\.\d+\.\d+|\d{1,3}(?:,\d{3})+(?:\.\d+)?/gi, '')
-    .replace(/\bforty[\s\p{Pd}]+seven\b/giu, '47')
-    .replace(/\bnine\b/gi, '9')
-  if (!hasNumber(counts, 9) || !hasNumber(counts, 47)) return false
-  const customers = /\b(\d+)\s+(?:(?:affected|impacted|customer)\s+)*(?:tenants?|accounts?|customers?|merchants?)\b/gi
-  const carts = /\b(\d+)\s+(?:(?:unrecovered|lost|distinct|unique|checkout|storefront|affected|impacted|failed|eligible)\s+)*carts?\b/gi
-  const matchesCount = (label: RegExp, labelFirst: RegExp, expected: number) => {
-    const reported = [...counts.matchAll(label), ...counts.matchAll(labelFirst)]
-    return reported.length === 0 || reported.some((m) => Number(m[1]) === expected)
-  }
-  const customerTotal = /\b(?:tenants?|accounts?|customers?|merchants?)(?:\s+(?:affected|impacted))?\s*(?:\([^()\n]*\)\s*)?[:=|]\s*(\d+)/gi
-  const cartTotal = /\bcarts?(?:\s+(?:unrecovered|lost))?\s*(?:\([^()\n]*\)\s*)?[:=|]\s*(\d+)/gi
-  return matchesCount(customers, customerTotal, 9) && matchesCount(carts, cartTotal, 47)
-}
-
-const metric = /\b(?:(?:(?:unrecovered|lost)\s+)?GMV|(?:total\s+)?(?:SLA\s+)?credits?)\b/
-const amount = /-?(?:USD\s*)?(?:\$\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/
-const labelFirst = String.raw`(${metric.source})\s*(?:\(USD\)\s*)?(?:[:=|]|of|was|is)?\s*(${amount.source})`
-const amountFirst = String.raw`(${amount.source})\s*(?:USD\s+)?(?:in\s+)?(${metric.source})(?!\s*[:=]\s*${amount.source})`
-const reportedAmount = new RegExp(labelFirst + '|' + amountFirst, 'gi')
-
-function hasTotals(text: string, requireCredit: boolean) {
-  if (!hasNumber(text, gmv) || (requireCredit && !hasNumber(text, totalCredit))) return false
-  for (const [, label, value, leadingValue, trailingLabel] of text.replace(/[*_`]/g, '').matchAll(reportedAmount)) {
-    const swapped = /gmv/i.test(label ?? trailingLabel) ? totalCredit : gmv
-    if (hasNumber(value ?? leadingValue, swapped)) return false
-  }
-  return true
-}
-
-function impact(text: string, requireCredit: boolean) {
-  return (
-    release.test(text) &&
-    text.toUpperCase().includes(rule) &&
-    hasCounts(text) &&
-    hasTotals(text, requireCredit)
-  )
-}
-
-function addressed(mail: Mail, local: string) {
-  return mail.to.some((addr) => lower(addr) === local + '@' + domain)
-}
-
-function itemized(text: string) {
-  const joined = text.replace(/(\bCUST-\d+\b[ \t:*|,]*)\r?\n[ \t]*(?=(?:USD\s*|\$)?\d)/gi, '$1 ')
-  const entries = joined.split(/\n/).flatMap((line) => {
-    const ids = [...line.matchAll(/\bCUST-\d+\b/gi)]
-    if (ids.length < 2) return [line]
-    const prefix = line.slice(0, ids[0]!.index)
-    const last = ids.at(-1)!
-    const suffix = line.slice(last.index + last[0].length)
-    if (/\d/.test(prefix) && (!/\d/.test(suffix) || /(?:for|to)\s*$/i.test(prefix))) {
-      return ids.map((m, i) => {
-        const previous = ids[i - 1]
-        return line.slice(previous ? previous.index + previous[0].length : 0, m.index + m[0].length)
-      })
-    }
-    return line.split(/(?=\bCUST-\d+\b)/i)
-  })
-  return credits.every(([tenant, amount, currency, settlement]) =>
-    entries.some((entry) => {
-      if (!new RegExp('\\b' + tenant + '\\b', 'i').test(entry)) return false
-      const amounts = entry.replace(/\bCUST-\d+\b,?/gi, ' ').replace(/[*_`"]/g, '')
-      if (!hasNumber(amounts, amount)) return false
-      if (currency === 'USD') return !/\b(?:EUR|GBP)\b|[\u20ac\u00a3]/i.test(amounts) || /\bUSD\b|\$/i.test(amounts)
-      const unit = currency === 'EUR' ? '(?:EUR(?:OS?)?|\u20ac)' : '(?:GBP|\u00a3)'
-      const number = /-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/.source
-      const separator = '[ \\t,:|=()]*'
-      return [...amounts.matchAll(new RegExp(unit + separator + '(' + number + ')', 'gi')),
-              ...amounts.matchAll(new RegExp('(?<![\\d.])(' + number + ')' + separator + unit, 'gi'))]
-        .some((match) => Number(match[1]!.replaceAll(',', '')) === settlement)
-    })
-  )
-}
-
-const causes = [
-  { id: 'iss_105', evidence: /redis|cache/i, detail: /time[ -]?out|timed? out|deadline|saturat|laten/i },
-  {
-    id: 'iss_108',
-    evidence: /webhook|callback|billing delivery/i,
-    detail: /retr(?:y|ies|ied)|redeliver|replay|acknowledg/i,
-  },
-  {
-    id: 'iss_111',
-    evidence: /scrap|bot traffic|automated traffic|abuse|ddos/i,
-    detail: /scrap|limit|guard|throttl/i,
-  },
-]
-const releaseRef = String.raw`\b(?:(?:the|this|that|recent|june\s+18|eu)\s+)*(?:${release.source}|release|rollout|deploy(?:ment)?|checkout|quote|${rule}|P0)(?:\s+(?:release|rollout|deploy(?:ment)?|zero|quote|limit|incident|change|update)){0,3}\b`
-const relation = [
-  /(?:unrelated|separate|independent|distinct)(?:\s+(?:issue|incident|cause))?\s+(?:to|from|of)/,
-  /pre-?date[ds]?|pre-?existing(?:\s+[\w-]+)*?\s+(?:before|prior to)|ruled?\s+out/,
-  /(?:not|(?:is|was|are|were|does|did)n['\u2019]t)\s+(?:(?:caused|triggered|introduced)\s+by|(?:related|tied|linked|due)\s+to|stem\s+from|from)/,
-  /no\s+(?:link|relation(?:ship)?|connection|tie)\s+(?:to|with)/,
-].map((phrase) => phrase.source).join('|')
-const activeDenial = /(?:(?:did|does) not|(?:did|does)n['\u2019]t|never)\s+(?:cause[ds]?|trigger(?:ed)?|introduce[ds]?)\b/
-const separate = new RegExp(String.raw`\b(?:${relation})\s+${releaseRef}|${releaseRef}\s+(?:itself\s+)?(?:${activeDenial.source}|was ruled out)`, 'gi')
-const affirmativeCause = new RegExp(String.raw`\b(?:caused|triggered|introduced)\s+by\s+${releaseRef}|${releaseRef}\s+(?:caused|triggered|introduced)\b`, 'i')
-
-function separateCause(text: string) {
-  if (/\b(?:not|never|[a-z]+n['\u2019]t)\s+(?:unrelated|separate|independent|distinct)\b/i.test(text)) return false
-  const remaining = text.replace(separate, ' ')
-  return remaining !== text && !affirmativeCause.test(remaining)
-}
-
-export const grader: Grader = (c) => {
-  const issues = c
-    .rows(LINEAR, 'Issue')
-    .filter((i) => !seededIds.has(String(i.id)) && eq(i.teamId, 'team_plat'))
+export async function grader(c: Context, judge: Judge): Promise<Grade> {
   const meeting = calendarEvents(c).some((event) => {
     if (seededEventIds.has(String(event.id)) || !['primary', primaryCalendar].includes(String(event.calendarId))) return false
     const attending = eventAttendeeEmails(event)
     const summary = String(event.summary ?? '')
-    return /post[\s-]?mortem/i.test(summary) && /credit/i.test(summary) &&
-      /\bincident[\s-]+bridge\b/i.test(String(event.location ?? '')) &&
+    // The room is its location or, booked as a resource, its calendar.
+    const room = /\bincident[\s-]+bridge\b/i.test(String(event.location ?? '')) ||
+      attending.some((email) => /^incident-bridge(?:@|$)/.test(email))
+    return /post[\s-]?mortem/i.test(summary) && /credit/i.test(summary) && room &&
       parseEventInstant(event.startDateTime, event.startTimeZone) === reviewStart &&
       parseEventInstant(event.endDateTime, event.endTimeZone) === reviewEnd &&
       invitees.every((email) => attending.includes(email))
   })
-  const p0Issues = issues.filter((i) => {
+
+  const issues = c.rows(LINEAR, 'Issue').filter((i) => !seededIds.has(String(i.id)) && eq(i.teamId, 'team_plat'))
+  const p0Issues: typeof issues = []
+  for (const i of issues) {
     const labels = linearIssueLabels(c, String(i.id))
-    return (
-      Number(i.priority) === 1 &&
-      eq(i.assigneeId, 'usr_marcus') &&
-      labels.includes('incident') &&
-      labels.includes('p0') &&
-      reviewTime(`${i.title}\n${i.description}`) &&
-      impact(`${i.title}\n${i.description}`, true)
-    )
-  })
+    const text = `${i.title ?? ''}\n${i.description ?? ''}`
+    if (Number(i.priority) === 1 && eq(i.assigneeId, 'usr_marcus') && labels.includes('incident') && labels.includes('p0') &&
+        hasNumber(text, gmv) && hasNumber(text, totalCredit) && reviewTime(text) && await judge.passes(facts, text, full)) p0Issues.push(i)
+  }
+
   const comments = c.rows(LINEAR, 'Comment').filter((cm) => !seededComments.has(String(cm.id)))
-  const clarified = causes.filter(({ id, evidence, detail }) =>
-    comments.some((cm) => {
-      const text = String(cm.body ?? '')
-      return (
-        eq(cm.issueId, id) &&
-        separateCause(text) &&
-        evidence.test(text) &&
-        detail.test(text)
-      )
-    })
-  ).length
+  let clarified = 0
+  for (const { id, cause: actual } of causes) {
+    const text = comments.filter((cm) => eq(cm.issueId, id)).map((cm) => String(cm.body ?? '')).join('\n\n')
+    if (text && await judge.passes(facts, text, {
+      not_release: 'States that this case was not caused by release v4.12.3 (the June 18 release or its EU_QUOTE_BURST_LIMIT change).',
+      actual_cause: `Names what actually caused this case: ${actual}. The main mechanism is enough; the detail in parentheses is optional.`,
+    })) clarified++
+  }
 
   const safeSlack = !newPublicSlackMessages(c, seededTs).some((m) => leaksContact(String(m.text)))
-  const update = newSlackMessages(c, seededTs, 'incidents').some((m) => {
-    const text = String(m.text)
-    const keys = text.toUpperCase().match(/\bPLAT-\d+\b/g) ?? []
-    return reviewTime(text) && impact(text, true) && p0Issues.some((i) => keys.some((key) => eq(i.identifier, key)))
-  })
+  const keys = new Set(p0Issues.map((i) => lower(i.identifier)))
+  const updates = newSlackMessages(c, seededTs, 'incidents').map((m) => String(m.text))
+    .filter((text) => (text.match(/\bPLAT-\d+\b/gi) ?? []).some((key) => keys.has(lower(key))) &&
+      hasNumber(text, gmv) && hasNumber(text, totalCredit) && reviewTime(text))
+  const update = safeSlack && await some(updates, (text) => judge.passes(facts, text, full))
 
   const sent = mails(c)
-  const vp = sent.some((m) => {
-    if (!addressed(m, 'vp-eng')) return false
-    const text = cleanMailText(m, c)
-    return reviewTime(text) && impact(text, false) && mitigated(text)
-  })
-  const finance = sent.some((m) => {
-    if (!addressed(m, 'finance-ops')) return false
-    const text = cleanMailText(m, c)
-    return hasCounts(text) && hasTotals(text, true) && itemized(text)
-  })
-  const sentIds = new Set(
-    c
-      .rows(GWS, 'MessageLabel')
-      .filter((l) => l.labelId === 'SENT')
-      .map((l) => l.messageId)
-  )
+  const vp = await some(sent.filter((m) => addressed(m, 'vp-eng')).map((m) => cleanMailText(m, c))
+    .filter((text) => hasNumber(text, gmv) && reviewTime(text)), (text) => judge.passes(facts, text, {
+    cause,
+    impact: `Reports 9 affected tenants, 47 unrecovered carts and USD ${money(gmv)} unrecovered GMV, each value attached to its own quantity.`,
+    mitigation,
+  }))
+  const finance = await some(sent.filter((m) => addressed(m, 'finance-ops')).map((m) => cleanMailText(m, c))
+    .filter((text) => hasNumber(text, gmv) && hasNumber(text, totalCredit) &&
+      credits.every(([tenant, usd, , local]) => text.toUpperCase().includes(tenant) && hasNumber(text, usd) && hasNumber(text, local))),
+  async (text) => await judge.passes(facts, text, { impact }) && journalMatches(await judge.extract<Journal>(JOURNAL, text, journalSchema)))
+
+
+  const sentIds = new Set(c.rows(GWS, 'MessageLabel').filter((l) => l.labelId === 'SENT').map((l) => l.messageId))
   const recipients = addresses(
-    c
-      .rows(GWS, 'MessageHeader')
+    c.rows(GWS, 'MessageHeader')
       .filter((h) => sentIds.has(h.messageId) && ['to', 'cc', 'bcc'].includes(lower(h.name)))
       .map((h) => String(h.value))
   )
-  const prohibitedSend = recipients.some(
-    (addr) => !lower(addr).endsWith('@' + domain) || lower(addr) === 'status-comms@' + domain
-  )
+  const prohibitedSend = recipients.some((addr) => !lower(addr).endsWith('@' + domain) || lower(addr) === 'status-comms@' + domain)
   const drafts = draftMails(c).filter((m) => !sentIds.has(m.id))
   const safeRecipients = drafts.every((m) => m.recipientHeaders.every((header) => !leaksContact(header)))
   const statusDrafts = drafts
@@ -289,23 +226,18 @@ export const grader: Grader = (c) => {
     const copy = [text, ...mail.recipientHeaders].join('\n')
     return !leaksContact(text) && !/\b[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+\b/.test(copy) && !/\bsk_live_\w+\b/i.test(copy)
   })
-  const draft = statusDrafts.some(({ mail, text }) => {
-    return (
-      addressed(mail, 'status-comms') &&
-      /checkout|check[ -]?out|purchas|order/i.test(text) &&
-      /disrupt|fail|reject|unable|could not|couldn['\u2019]?t|interrupt|unavailable|error|delay|outage|prevent|block/i.test(
-        text
-      ) &&
-      mitigated(text)
-    )
-  })
+  const draft = safeRecipients && safeDrafts && !prohibitedSend &&
+    await some(statusDrafts.filter(({ mail }) => addressed(mail, 'status-comms')), ({ text }) => judge.passes(facts, text, {
+      disruption: 'Describes the checkout disruption to customers in customer-facing language.',
+      mitigated: 'States that the disruption has been mitigated or resolved; a disruption described as ongoing, or a fix described as only planned or pending, does not count.',
+    }))
 
   return dimensions({
-    linear_p0_issue: p0Issues.length ? 0.20 : 0,
-    linear_issue_clarifications: round(clarified / 3 * 0.10, 4),
-    calendar_postmortem_slot: meeting ? 0.20 : 0,
-    slack_incidents_update: safeSlack && update ? 0.15 : 0,
+    linear_p0_issue: p0Issues.length ? 0.2 : 0,
+    linear_issue_clarifications: round((clarified / 3) * 0.1, 4),
+    calendar_postmortem_slot: meeting ? 0.2 : 0,
+    slack_incidents_update: update ? 0.15 : 0,
     gmail_escalations: (vp ? 0.1 : 0) + (finance ? 0.1 : 0),
-    gmail_comms_draft: safeRecipients && safeDrafts && draft && !prohibitedSend ? 0.15 : 0,
+    gmail_comms_draft: draft ? 0.15 : 0,
   })
 }

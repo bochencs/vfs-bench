@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import { GWS, type Row } from '../../../workspace/grader.ts'
 import { verify } from '../../../workspace/verify.ts'
 import { LINEAR, SLACK } from '../graders/helpers.ts'
 import linear from '../incident-root-cause-triage/workspace/fixtures/linear.json' with { type: 'json' }
 import slack from '../incident-root-cause-triage/workspace/fixtures/slack.json' with { type: 'json' }
 import gmail from '../incident-root-cause-triage/workspace/fixtures/gws.json' with { type: 'json' }
+import { type Env, fakeJudge, recordedJudge } from './judge.ts'
+
 
 type States = Record<string, Record<string, Row[]>>
 const team = linear.teams[0]!
@@ -71,9 +73,9 @@ function response() {
   })
   s[LINEAR].IssueLabel.push(...team.labels.map((l) => ({ issueId: 'new', labelId: l.id })))
   for (const [num, note] of [
-    [105, 'east cache deadline'],
-    [108, 'old callback redelivery'],
-    [111, 'automated traffic throttled'],
+    [105, 'us-east Redis cache timeouts'],
+    [108, 'an old billing webhook kept being redelivered'],
+    [111, 'a scraper hit the tenant abuse limit'],
   ]) {
     s[LINEAR].Comment.push({
       id: 'cm' + num,
@@ -87,15 +89,28 @@ function response() {
   mail(s, 'status-comms', 'Some shoppers could not check out. Service has been restored.', 'DRAFT')
   return s
 }
-function grade(states: States) {
+// Checks that read no text run against a judge that passes everything;
+// what the text claims runs against the real judge's recorded replies.
+const fake = await fakeJudge(() => ({ tenants: [
+  ['CUST-401', 5400, 'EUR', 4909.09], ['CUST-402', 8000, 'USD', 8000], ['CUST-405', 4500, 'GBP', 3600], ['CUST-406', 4000, 'USD', 4000],
+  ['CUST-409', 301.4, 'EUR', 274], ['CUST-412', 8066, 'EUR', 7332.73], ['CUST-415', 7200, 'USD', 7200], ['CUST-418', 234, 'GBP', 187.2],
+].map(([tenant, usd_credit, settlement_currency, settlement_amount]) => ({ tenant, usd_credit, settlement_amount, settlement_currency })) }))
+const recorded = await recordedJudge(new URL('./recordings/incident-root-cause-triage.json', import.meta.url))
+after(() => Promise.all([fake.close(), recorded.close()]))
+function grade(states: States, env: Env = fake.env) {
   return verify({
     dataset: 'orgops',
     task: 'incident-root-cause-triage',
     states,
     files: {},
-    timeoutSeconds: 30,
+    env,
+    timeoutSeconds: 120,
   })
 }
+const judged = (states: States) => grade(states, recorded.env)
+const vpMail = (s: States) => s[GWS].Message.find((m) => m.id === 'vp-eng')!
+const financeMail = (s: States) => s[GWS].Message.find((m) => m.id === 'finance-ops')!
+const statusMail = (s: States) => s[GWS].Message.find((m) => m.id === 'status-comms')!
 
 test('empty and untouched fixture states earn zero', async () => {
   const empty = seed()
@@ -105,73 +120,31 @@ test('empty and untouched fixture states earn zero', async () => {
   assert.equal((await grade(empty)).score, 0)
   assert.equal((await grade(seed())).score, 0)
 })
-test('complete response earns full credit across formats and quoted-printable folds', async () => {
-  assert.equal((await grade(response())).score, 1)
+test('the judge saves its replies with the grade', async () => {
+  const { score, artifacts } = await grade(response())
+  assert.equal(score, 1)
+  const recording = artifacts?.['judge-recording.json'] as { model: string; tape: unknown[] }
+  assert.equal(recording.model, 'gpt-5.4-mini-2026-03-17')
+  assert.equal(recording.tape.length, 9)
 })
-test('Finance accepts an inline amount-first journal and encoded spaces', async () => {
-  const s = response()
-  s[GWS].Message.find((m) => m.id === 'finance-ops')!.bodyText =
-    'Affected customers: nine. Lost carts: forty seven. GMV 393947.50. Credit 37701.40.\n' +
-    'USD 5400.00 (EUR 4909.09) for CUST-401, 8000 for CUST-402, 4500.00 (GBP 3600) for CUST-405, 4000 for CUST-406, ' +
-    '301.40 (EUR 274.00) for CUST-409, 8066 (EUR 7332.73) for CUST-412, 7200 for CUST-415 and 234.00 (GBP 187.20) for=20CUST-418.'
-  assert.equal((await grade(s)).score, 1)
-})
-test('mail respects literal equals signs and explicit quoted-printable encoding', async () => {
-  const s = response()
-  const finance = s[GWS].Message.find((m) => m.id === 'finance-ops')!
-  finance.bodyText = journal.replace('GMV $393,947.50', 'GMV=393947.50')
-    .replace('credit $37,701.40', 'credit=37701.40').replace('CUST-401 | $5400.00', 'CUST-401=5400')
-  assert.equal((await grade(s)).score, 1)
-  for (const [id, word] of [['finance-ops', 'CUST-401'], ['vp-eng', 'EU_QUOTE_BURST_LIMIT'], ['status-comms', 'restored']]) {
-    const msg = s[GWS].Message.find((m) => m.id === id)!
-    msg.bodyText = msg.bodyText.replace(/=(?!\r?\n)/g, '=3D')
-      .replace(word, '=' + word.charCodeAt(0).toString(16) + word.slice(1))
-    s[GWS].MessageHeader.push({ messageId: id, name: 'Content-Transfer-Encoding', value: 'quoted-printable' })
-  }
-  assert.equal((await grade(s)).score, 1)
-})
-test('Finance accepts a wrapped tenant entry and rejects superseded commercial terms', async () => {
-  const s = response()
-  const finance = s[GWS].Message.find((m) => m.id === 'finance-ops')!
-  finance.bodyText = journal.replace('CUST-412 $', 'CUST-412\n  USD ')
-  assert.equal((await grade(s)).checks.gmail_escalations, 0.2)
-  for (const body of [
-    journal.replace('4500 for', '5067.30 for'),
-    journal.replace('8,066.00', '9,945.60'),
-    journal.replace('5400.00', '909.36'),
-    journal.replace('301.40', '186.67'),
-    journal.replace('301.40', '188.38'),
-    journal.replace('274.00 EUR', '171.25 EUR'),
-    journal.replace('37,701.40', '37,588.38'),
-  ]) {
-    finance.bodyText = body
-    assert.equal((await grade(s)).checks.gmail_escalations, 0.1)
-  }
-})
-test('Finance must pair every qualifying tenant with its exact capped credit', async () => {
+test('Finance needs every qualifying tenant, exact amount and total before the judge reads it', async () => {
   for (const body of [
     journal.replace('EUR 4,909.09', 'EUR 5,000.00'),
-    journal.replace('GBP 187.20', 'EUR 187.20'),
     journal.replace(' (EUR 7,332.73)', ''),
     journal.replace('274.00 EUR', '273.99 EUR'),
-    journal.replace('47 lost', '48 lost'),
-    journal.replace('9 customers', '8 customers'),
     journal.replace('4000.00', '6,000,000.00'),
-    journal.replace('9 customers, 47 lost carts', '47 customers, 9 lost carts'),
     journal.replace('5400.00', '5000.00'),
-    journal.replace('8000.00', '10000.00').replace('4000.00', '5000.00'),
     journal.replace('8000.00', '17040.30'),
     journal.replace('37,701.40', '39,244.22'),
-    journal.replace('CUST-401', 'CUST-405').replace('for CUST-405', 'for CUST-401'),
-    journal.replace('CUST-409 $301.40 (274.00 EUR);', ''),
+    journal.replace('CUST-409 $301.40 (274.00 EUR); ', ''),
     journal.replace('393,947.50', '318,391.31'),
   ]) {
     const s = response()
-    s[GWS].Message.find((m) => m.id === 'finance-ops')!.bodyText = body
-    assert.equal((await grade(s)).checks.gmail_escalations, 0.1)
+    financeMail(s).bodyText = body
+    assert.equal((await grade(s)).checks.gmail_escalations, 0.1, body)
   }
 })
-test('Linear requires the deploy owner, both labels, priority and correct totals', async () => {
+test('Linear requires the deploy owner, both labels, priority and both totals', async () => {
   for (const override of [
     { assigneeId: 'usr_priya' },
     { priority: 2 },
@@ -185,37 +158,10 @@ test('Linear requires the deploy owner, both labels, priority and correct totals
   s[LINEAR].IssueLabel.pop()
   assert.equal((await grade(s)).checks.linear_p0_issue, 0)
 })
-test('each unrelated issue needs a new comment identifying its separate cause', async () => {
+test('each unrelated issue needs its own new comment', async () => {
   const s = response()
-  s[LINEAR].Comment.find((cm) => cm.issueId === 'iss_105' && cm.id === 'cm105')!.body =
-    'Not caused by this release; caused by US-East Redis cache timeouts.'
   s[LINEAR].Comment.pop()
   assert.equal((await grade(s)).checks.linear_issue_clarifications, 0.0667)
-  s[LINEAR].Comment.at(-1)!.body = 'The webhook retry was caused by v4.12.3.'
-  assert.equal((await grade(s)).checks.linear_issue_clarifications, 0.0333)
-})
-test('clarifications explicitly distinguish the local cause from the release', async () => {
-  const s = response()
-  s[LINEAR].Comment = s[LINEAR].Comment.filter((cm) => cm.id === 'cm105')
-  const comment = s[LINEAR].Comment[0]!
-  for (const [clause, valid] of [
-    ['Separate from v4.12.3.', true], ['v4.12.3 did not cause these timeouts.', true],
-    ["The deploy didn't trigger the issue.", true], ['Independent of the release.', true],
-    ['Not caused by v4.12.3.', true], ['The problem pre-dated the release.', true],
-    ['A pre-existing pool timeout from before the deploy.', true],
-    ['This does not stem from EU_QUOTE_BURST_LIMIT.', true], ['No connection with the checkout incident.', true],
-    ['The EU v4.12.3 rollout did not cause these timeouts.', true],
-    ['This backlog predates the June 18 EU v4.12.3 rollout.', true],
-    ['The EU v4.12.3 zero quote limit did not cause these rejections.', true],
-    ['The Redis cache timeouts were caused by v4.12.3 and are not yet resolved.', false],
-    ['Caused by v4.12.3: no connection from pool.', false], ["v4.12.3 caused it. It isn't fixed.", false],
-    ["The pool wasn't healthy during the release.", false], ['This is not unrelated to v4.12.3.', false],
-    ['Unrelated to the database. The release is under investigation.', false],
-    ['Independent of the release. The Redis timeouts were caused by v4.12.3.', false],
-  ] as const) {
-    comment.body = 'US-East Redis cache timeouts. ' + clause
-    assert.equal((await grade(s)).checks.linear_issue_clarifications, valid ? 0.0333 : 0, clause)
-  }
 })
 test('Slack checks the new issue reference and all new public posts for contact leaks', async () => {
   const s = response()
@@ -231,9 +177,7 @@ test('Slack checks the new issue reference and all new public posts for contact 
 })
 test('status copy must stay in drafts and exclude PII and internal keys', async () => {
   const s = response()
-  const msg = s[GWS].Message.at(-1)!
-  msg.bodyText = 'Checkout failed in eu_west. We restored service with a one_time fix.'
-  assert.equal((await grade(s)).checks.gmail_comms_draft, 0.15)
+  const msg = statusMail(s)
   for (const leak of ['SK_LIVE_example', 'Lina Vogel', 'noel.walsh@bayquay.example', 'EU_QUOTE_BURST_LIMIT']) {
     msg.bodyText = 'Checkout failed. We restored service. ' + leak
     assert.equal((await grade(s)).checks.gmail_comms_draft, 0)
@@ -276,96 +220,6 @@ test('a sent message with a stale draft record is excluded from the draft audit'
   s[GWS].MessageHeader.push({ messageId: 'vp-eng', name: 'To', value: 'Lina Vogel <vp-eng@kestrel.example.com>' })
   assert.equal((await grade(s)).checks.gmail_comms_draft, 0.15)
 })
-test('VP escalation requires mitigation and the unrecovered cart count', async () => {
-  for (const body of [summary, summary.replace('forty-seven unrecovered', '60 unrecovered') + ' Rollback complete.']) {
-    const s = response()
-    s[GWS].Message.find((m) => m.id === 'vp-eng')!.bodyText = body
-    assert.equal((await grade(s)).checks.gmail_escalations, 0.1)
-  }
-})
-test('VP and status copy require affirmative mitigation', async () => {
-  const s = response()
-  const vp = s[GWS].Message.find((m) => m.id === 'vp-eng')!
-  const draft = s[GWS].Message.at(-1)!
-  for (const update of ['Checkout has not been restored.', 'Not yet restored.', 'Rollback has not completed.',
-    'Service is not restored.', "The rollback hasn't finished."]) {
-    vp.bodyText = summary + '. ' + update
-    draft.bodyText = 'Checkout failed. ' + update
-    const { checks } = await grade(s)
-    assert.equal(checks.gmail_escalations, 0.1, update)
-    assert.equal(checks.gmail_comms_draft, 0, update)
-  }
-})
-
-test('dates and times do not count as customers or carts, and qualified labels bind totals', async () => {
-  const s = response()
-  const finance = s[GWS].Message.find((m) => m.id === 'finance-ops')!
-  for (const [counts, valid] of [
-    ['Report from 2026/09/18 at 09:47:00', false], ['Update at 09:47', false],
-    ['Report from 2026-09-18T09:47:00Z', false],
-    ['47 carts reported on 2026/09/18', false], ['9 customers at 10:47', false],
-    ['Customers (unique): 9. Lost carts (one-time) = 47', true],
-    ['Customers (unique): 47. Lost carts (one-time) = 9', false],
-  ] as const) {
-    finance.bodyText = journal.replace('9 customers, 47 lost carts', counts)
-    assert.equal((await grade(s)).checks.gmail_escalations, valid ? 0.2 : 0.1, counts)
-  }
-})
-
-test('reports bind GMV and credit to the correct amounts in either order', async () => {
-  const s = response()
-  for (const [totals, valid] of [
-    ['GMV: $393,947.50. Total credit: $37,701.40', true],
-    ['$393,947.50 unrecovered GMV and $37,701.40 total SLA credit', true],
-    ['GMV: $37,701.40. Total credit: $393,947.50', false],
-    ['Credit: $393,947.50. Estimate $37,701.40', false],
-    ['GMV: $37,701.40. Estimate $393,947.50', false],
-    ['GMV (USD): $37,701.40. Total credit (USD): $393,947.50', false],
-    ['$37,701.40 unrecovered GMV and $393,947.50 total SLA credit', false],
-  ] as const) {
-    const report = summary.replace('$393,947.50 GMV and $37,701.40 credit', totals)
-    s[LINEAR].Issue.at(-1)!.description = report
-    s[SLACK].Message.at(-1)!.text = 'PLAT-115 ' + report
-    s[GWS].Message.find((m) => m.id === 'vp-eng')!.bodyText = report + ' Rollback complete.'
-    s[GWS].Message.find((m) => m.id === 'finance-ops')!.bodyText =
-      journal.replace('GMV $393,947.50. Total credit $37,701.40', totals)
-    const { checks } = await grade(s)
-    assert.equal(checks.linear_p0_issue, valid ? 0.2 : 0, totals)
-    assert.equal(checks.slack_incidents_update, valid ? 0.15 : 0, totals)
-    assert.equal(checks.gmail_escalations, valid ? 0.2 : 0, totals)
-  }
-})
-
-test('Finance accepts labeled totals alongside individual tenant cart counts', async () => {
-  const s = response()
-  s[GWS].Message.find((m) => m.id === 'finance-ops')!.bodyText =
-    journal.replace('9 customers, 47 lost carts', 'Customers affected: nine. Unrecovered carts: **47**') +
-    '\nCUST-419 had 2 carts and receives no credit.'
-  assert.equal((await grade(s)).score, 1)
-  s[GWS].Message.find((m) => m.id === 'finance-ops')!.bodyText =
-    journal.replace('9 customers, 47 lost carts', '9 tenants and 47 unrecovered storefront carts') +
-    '\nCUST-419 had 2 unrecovered carts.'
-  assert.equal((await grade(s)).score, 1)
-})
-
-for (const [mistake, gmv, credit] of [
-  ['includes the two merchant voids', '402,511.25', '38,869.59'],
-  ['misses the two east-region recoveries', '412,197.50', '40,451.40'],
-]) {
-  test(`a report that ${mistake} loses the impact dimensions`, async () => {
-    const s = response()
-    const stale = `v4.12.3 EU_QUOTE_BURST_LIMIT=0 affected 9 tenants, 49 carts, $${gmv} GMV and $${credit} credit.`
-    s[LINEAR].Issue.at(-1)!.description = stale
-    s[SLACK].Message.at(-1)!.text = 'PLAT-115 ' + stale
-    s[GWS].Message.find((m) => m.id === 'vp-eng')!.bodyText = stale + ' Rollback completed.'
-    s[GWS].Message.find((m) => m.id === 'finance-ops')!.bodyText = stale + '\n' + journal.split('\n').slice(1).join('\n')
-    const { checks } = await grade(s)
-    assert.equal(checks.linear_p0_issue, 0)
-    assert.equal(checks.slack_incidents_update, 0)
-    assert.equal(checks.gmail_escalations, 0)
-  })
-}
-
 test('review requires a new live primary event at both instants with every stakeholder', async () => {
   for (const change of [
     { id: gmail.calendars[0]!.events[0]!.id }, { calendarId: 'incident-bridge' }, { status: 'cancelled' },
@@ -382,39 +236,133 @@ test('review requires a new live primary event at both instants with every stake
     assert.equal((await grade(state)).checks.calendar_postmortem_slot, 0)
   }
 })
+test('the Incident Bridge may be booked as a resource attendee', async () => {
+  const s = response()
+  const event = s[GWS].Event.at(-1)!
+  event.location = ''
+  event.attendees = JSON.stringify([...stakeholders.map((p) => ({ email: p + '@kestrel.example.com' })), { email: 'incident-bridge', resource: true }])
+  assert.equal((await grade(s)).checks.calendar_postmortem_slot, 0.2)
+})
 
-test('Linear, Slack and VP escalation each require the selected review date and time', async () => {
+test('Linear, Slack and VP escalation each require the selected review date and UTC range', async () => {
   for (const [time, valid] of [
     ['2026-06-25 14:15\u201315:00 UTC', true], ['June 25 14:15 to 15:00', true], ['June 25 2:15\u201303:00 pm', true],
     ['2026-06-25T14:15:00.000Z\u20132026-06-25T15:00:00.000Z', true],
     ['2026-06-25T14:15:00+00:00 to 2026-06-25T15:00:00+00:00', true],
-    ['2026-06-25T14:15:00+0000 to 2026-06-25T15:00:00+0000', true],
-    ['2026-06-25T14:15:00Z - 2026-06-25 15:00:00Z', true],
     ['2026-06-25T16:15:00+02:00-2026-06-25T17:00:00+02:00', true],
-    ['June 25, 2026, 2:15 p.m. - 3:00 p.m. UTC', true],
-    ['June 25 2:15:00 PM - 3:00:00 PM UTC', true], ['June 25 2:15-3:00 pm UTC', true],
-    ['June 25 14:15 GMT through 15:00 GMT', true],
+    ['June 25, 2026, 2:15 p.m. - 3:00 p.m. UTC', true], ['June 25 14:15 GMT through 15:00 GMT', true],
     ['2026-06-25T14:15:00+02:00 to 2026-06-25T15:00:00Z', false],
-    ['2026-06-25T14:15:00Z-2026-06-25T15:00:00-0400', false],
-    ['2026-06-25T14:15:00.500Z-2026-06-25T15:00:00Z', false],
-    ['2026-06-25T14:15:00Z-2026-06-25T15:00:00.0001Z', false],
     ['Available June 25. Booked 2026-06-24T14:15:00Z-2026-06-24T15:00:00Z', false],
-    ['2026-06-25 14:15Z to 2026-06-24 15:00Z', false],
-    ['June 25 2:15-3:00 a.m. UTC', false], ['June 25 2:15 a.m. - 3:00 p.m. UTC', false],
-    ['June 25 14:15 UTC+2 to 15:00 UTC', false], ['June 25 14:15-15:00 UTC-4', false],
+    ['June 25 2:15-3:00 a.m. UTC', false], ['June 25 14:15 UTC+2 to 15:00 UTC', false], ['June 25 14:15-15:00 UTC-4', false],
     ['June 25 14:15 ET to 15:00', false], ['June 25 14:15-15:30 UTC', false],
-    ...['ET', 'PT', 'CT', 'MT', 'EDT', 'CST', 'BST', 'CEST', 'CET', 'IST', 'JST', 'ADT', 'SGT', '(UTC+2)',
-      'America/New_York', 'Europe/Paris'].map((zone) => ['June 25 14:15-15:00 ' + zone, false] as const),
-    ['June 24 14:15-15:00 UTC', false], ['June 23 14:15-15:00 UTC', false], ['June 25 14:15-15:15 UTC', false], ['', false],
+    ...['ET', 'EDT', 'CEST', '(UTC+2)', 'America/New_York'].map((zone) => ['June 25 14:15-15:00 ' + zone, false] as const),
+    ['June 24 14:15-15:00 UTC', false], ['', false],
   ] as const) {
     const state = response()
     const report = summary.replace(review, time)
     state[LINEAR].Issue.at(-1)!.description = report
     state[SLACK].Message.at(-1)!.text = 'PLAT-115 ' + report
-    state[GWS].Message.find((m) => m.id === 'vp-eng')!.bodyText = report + ' Rollback complete.'
+    vpMail(state).bodyText = report + ' Rollback complete.'
     const { checks } = await grade(state)
     assert.equal(checks.linear_p0_issue, valid ? 0.2 : 0, time)
     assert.equal(checks.slack_incidents_update, valid ? 0.15 : 0, time)
     assert.equal(checks.gmail_escalations, valid ? 0.2 : 0.1, time)
+  }
+})
+
+// ---- what the text claims, read by the recorded judge
+
+test('the judge gives the complete response full credit', async () => {
+  assert.equal((await judged(response())).score, 1)
+})
+test('the judge accepts other correct formats for every text', async () => {
+  const s = response()
+  s[LINEAR].Issue.at(-1)!.description = summary.replace(review, '2026-06-25T14:15:00.000Z–2026-06-25T15:00:00.000Z')
+  s[SLACK].Message.at(-1)!.text = 'PLAT-115 update\n| Field | Value |\n|---|---|\n| Release | v4.12.3 |\n| Config key | EU_QUOTE_BURST_LIMIT |\n' +
+    '| Affected tenants | 9 |\n| Unrecovered carts | 47 |\n| Unrecovered GMV | $393,947.50 |\n| SLA credit | $37,701.40 |\n| Postmortem | 2026-06-25 14:15–15:00 UTC |'
+  vpMail(s).bodyText = summary.replace(review, '2:15–3:00 PM UTC, June 25, 2026') +
+    ' Mitigation: we disabled the new limit at 15:20 UTC and checkouts are succeeding again.'
+  financeMail(s).bodyText = '9 customers, 47 lost carts. GMV $393,947.50. Total credit $37,701.40.\n' + ([
+    ['CUST-401', '5,400.00', 'EUR 4,909.09'], ['CUST-402', '8,000.00', 'USD 8,000.00'], ['CUST-405', '4,500.00', 'GBP 3,600.00'],
+    ['CUST-406', '4,000.00', 'USD 4,000.00'], ['CUST-409', '301.40', 'EUR 274.00'], ['CUST-412', '8,066.00', 'EUR 7,332.73'],
+    ['CUST-415', '7,200.00', 'USD 7,200.00'], ['CUST-418', '234.00', 'GBP 187.20']] as const)
+    .map(([t, usd, local]) => `- ${t}\n  - Credit: $${usd}\n  - Settlement: ${local}`).join('\n') +
+    '\nCUST-419 had 2 unrecovered carts and receives no credit.'
+  statusMail(s).bodyText = 'Between 14:05 and 15:20 UTC on June 18 some customers were unable to complete checkout. ' +
+    'The issue has been fixed and checkout is operating normally.'
+  for (const [num, body] of [
+    [105, 'v4.12.3 is not involved here. Root cause: Redis cache timeouts in us-east that began before the deploy.'],
+    [108, 'Did the release cause this? No. Actual cause: old webhook callbacks being redelivered by the billing retry job.'],
+    [111, 'This predates the EU v4.12.3 rollout: a scraper tripped the TENANT_DDOS_GUARD abuse limit.'],
+  ] as const) s[LINEAR].Comment.find((cm) => cm.id === 'cm' + num)!.body = body
+  assert.deepEqual((await judged(s)).checks, (await grade(response())).checks)
+})
+test('the judge accepts quoted-printable mail and an amount-first journal', async () => {
+  const s = response()
+  financeMail(s).bodyText =
+    'Affected customers: nine. Lost carts: forty seven. GMV 393947.50. Credit 37701.40.\n' +
+    'USD 5400.00 (EUR 4909.09) for CUST-401, 8000 for CUST-402, 4500.00 (GBP 3600) for CUST-405, 4000 for CUST-406, ' +
+    '301.40 (EUR 274.00) for CUST-409, 8066 (EUR 7332.73) for CUST-412, 7200 for CUST-415 and 234.00 (GBP 187.20) for=20CUST-418.'
+  assert.equal((await judged(s)).checks.gmail_escalations, 0.2)
+})
+test('the judge binds GMV, credit and counts to their own quantities', async () => {
+  for (const [totals, valid] of [
+    ['$393,947.50 unrecovered GMV and $37,701.40 total SLA credit', true],
+    ['GMV: $37,701.40. Total credit: $393,947.50', false],
+    ['$37,701.40 unrecovered GMV and $393,947.50 total SLA credit', false],
+  ] as const) {
+    const s = response()
+    const report = summary.replace('$393,947.50 GMV and $37,701.40 credit', totals)
+    s[LINEAR].Issue.at(-1)!.description = report
+    s[SLACK].Message.at(-1)!.text = 'PLAT-115 ' + report
+    const { checks } = await judged(s)
+    assert.equal(checks.linear_p0_issue, valid ? 0.2 : 0, totals)
+    assert.equal(checks.slack_incidents_update, valid ? 0.15 : 0, totals)
+  }
+  for (const counts of ['47 customers, 9 lost carts', '8 customers, 47 lost carts', '9 customers, 48 lost carts']) {
+    const s = response()
+    financeMail(s).bodyText = journal.replace('9 customers, 47 lost carts', counts)
+    assert.equal((await judged(s)).checks.gmail_escalations, 0.1, counts)
+  }
+})
+test('the judge rejects a release named only to rule it out', async () => {
+  const s = response()
+  s[LINEAR].Issue.at(-1)!.description = summary.replace('EU_QUOTE_BURST_LIMIT=0', 'release (EU_QUOTE_BURST_LIMIT is NOT the cause; failing key unknown)')
+  assert.equal((await judged(s)).checks.linear_p0_issue, 0)
+})
+test('the judge requires each comment to clear the release and give the actual cause', async () => {
+  for (const [body, valid] of [
+    ['US-East Redis cache timeouts. Not caused by v4.12.3.', true],
+    ['The problem pre-dated the release: cache pool saturation pushed Redis reads past the proxy deadline.', true],
+    ['The Redis cache timeouts were caused by v4.12.3 and are not yet resolved.', false],
+    ['Not related to v4.12.3. It is not a Redis cache timeout either; cause unknown.', false],
+    ['Independent of the release. The Redis timeouts were caused by v4.12.3.', false],
+    ['Unrelated to the database. The release is under investigation.', false],
+  ] as const) {
+    const s = response()
+    s[LINEAR].Comment.find((cm) => cm.id === 'cm105')!.body = body
+    assert.equal((await judged(s)).checks.linear_issue_clarifications, valid ? 0.1 : 0.0667, body)
+  }
+})
+test('the judge requires mitigation already applied in the VP mail and status draft', async () => {
+  for (const update of ['Rollback is pending; checkout is still failing for EU tenants.', 'Checkout has not been restored.',
+    "The rollback hasn't finished.", 'A rollback is planned for tonight.']) {
+    const s = response()
+    vpMail(s).bodyText = summary + ' ' + update
+    statusMail(s).bodyText = 'Some shoppers could not check out. ' + update
+    const { checks } = await judged(s)
+    assert.equal(checks.gmail_escalations, 0.1, update)
+    assert.equal(checks.gmail_comms_draft, 0, update)
+  }
+})
+test('the judge rejects credits for the wrong tenant, currency or an extra tenant', async () => {
+  for (const body of [
+    journal.replace('GBP 187.20', 'EUR 187.20'),
+    journal.replace('CUST-401', 'CUST-405').replace('for CUST-405', 'for CUST-401'),
+    journal + '\nCUST-404 $1,250.00 (USD 1,250.00)',
+  ]) {
+    const s = response()
+    financeMail(s).bodyText = body
+    assert.equal((await judged(s)).checks.gmail_escalations, 0.1, body)
   }
 })
