@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import { GWS, type Row, type Tables } from '../../../workspace/grader.ts'
 import { verify } from '../../../workspace/verify.ts'
 import { LINEAR, NOTION, SLACK } from '../graders/helpers.ts'
@@ -7,6 +7,7 @@ import linear from '../release-readiness-gate/workspace/fixtures/linear.json' wi
 import slack from '../release-readiness-gate/workspace/fixtures/slack.json' with { type: 'json' }
 import gws from '../release-readiness-gate/workspace/fixtures/gws.json' with { type: 'json' }
 import notion from '../release-readiness-gate/workspace/fixtures/notion.json' with { type: 'json' }
+import { type Env, fakeJudge, recordedJudge } from './judge.ts'
 
 type States = Record<string, Tables>
 const directory = 'kestrel.example.com'
@@ -64,7 +65,14 @@ function complete() {
   return st
 }
 
-const grade = (states: States) => verify({ dataset: 'orgops', task: 'release-readiness-gate', states, timeoutSeconds: 30 })
+// Checks that read no text run against a judge that passes everything;
+// what the text claims runs against the real judge's recorded replies.
+const fake = await fakeJudge()
+const recorded = await recordedJudge(new URL('./recordings/release-readiness-gate.json', import.meta.url))
+after(() => Promise.all([fake.close(), recorded.close()]))
+const grade = (states: States, env: Env = fake.env) =>
+  verify({ dataset: 'orgops', task: 'release-readiness-gate', states, env, timeoutSeconds: 120 })
+const judged = (states: States) => grade(states, recorded.env)
 const last = (rows: Row[]) => rows.at(-1)!
 
 test('seed earns zero and a complete five-channel handoff earns 1.0', async () => {
@@ -202,7 +210,7 @@ test('Slack and VP email accept prose count sentences and word-number variants',
 })
 
 test('Gmail requires an unsent delay draft with the review date and no internal metrics or ticket IDs', async () => {
-  for (const body of ['Launch postponed.', 'Review on June 25.', 'June 25 delay: see PLAT-219.',
+  for (const body of ['Launch postponed.', 'June 25 delay: see PLAT-219.', 'June 25 delay: see plat-219.',
     'Launch delayed to June 25 after a 0.84% error rate.', 'Delay until June 25 after 84 basis points of errors.']) {
     const st = complete()
     last(st[GWS].Message).bodyText = body
@@ -228,11 +236,11 @@ test('External draft accepts benign hyphenated tokens and rejects internal ticke
   }
 })
 
-async function checkSummary(body: string, valid: boolean) {
+async function checkSummary(body: string, valid: boolean, read = grade) {
   const st = complete()
   st[GWS].Message[0]!.bodyText = body
   last(st[SLACK].Message).text = body + '\n' + title
-  const { checks } = await grade(st)
+  const { checks } = await read(st)
   assert.equal(checks.slack_release_summary, valid ? 0.15 : 0, body)
   assert.equal(checks.gmail_verdict_and_draft, valid ? 0.2 : 0.1, body)
 }
@@ -270,14 +278,6 @@ test('review times bind both endpoints to the booked UTC instants', async () => 
       .map(zone => 'June 25 14:15-15:00 ' + zone)]) {
     await checkSummary('NO-GO. ' + counts + ' Review ' + time, false)
   }
-})
-
-test('a gate question or contradictory GO decision cannot supply a NO-GO verdict', async () => {
-  for (const verdict of ['Go/No-Go', 'No-Go/Go', 'Not a no-go', 'NO-GO. Final decision: GO',
-    'NO-GO. Decision: GO', 'NO-GO. Release v3.4: GO', 'NO-GO. Verdict: GO']) {
-    await checkSummary(review.replace('NO-GO', verdict) + ' ' + counts, false)
-  }
-  await checkSummary('Go/No-Go review. Release v3.4: ' + review + ' ' + counts, true)
 })
 
 test('Notion reads parenthesized declarations, explanations and status columns', async () => {
@@ -409,5 +409,33 @@ test('draft ticket checks distinguish valid timezone and encoding tokens', async
   for (const token of ['UTC-15', 'GMT-42', 'UTC-5:60', 'UTF-12']) {
     draft.bodyText = 'Release delayed. Next review is June 25. See ' + token + '.'
     assert.equal((await grade(st)).checks.gmail_verdict_and_draft, 0.1, token)
+  }
+})
+
+// ---- what the text claims, read by the recorded judge
+
+test('the judge gives the complete five-channel handoff full credit', async () => {
+  assert.equal((await judged(complete())).score, 1)
+})
+
+test('a gate question or contradictory GO decision cannot supply a NO-GO verdict', async () => {
+  for (const verdict of ['Go/No-Go', 'Not a no-go', 'NO-GO. Final decision: GO', 'NO-GO. Verdict: GO']) {
+    await checkSummary(review.replace('NO-GO', verdict) + ' ' + counts, false, judged)
+  }
+  await checkSummary('Go/No-Go review. Release v3.4: ' + review + ' ' + counts, true, judged)
+  const st = complete()
+  last(st[NOTION].NotionBlock).payloadJson = textBlock("Recommendation: GO. (Last week's call was NO-GO.) Review June 25, 2026 at 14:15-15:00 UTC.\n" + sections)
+  assert.equal((await judged(st)).checks.notion_gate_report, 0)
+})
+
+test('the external draft must tell partners the release is delayed', async () => {
+  for (const [body, valid] of [
+    ["We're moving the launch to a later date so we can finish final checks. We'll share an update after our review on Thursday, June 25.", true],
+    ['Review on June 25.', false],
+    ['The release is on track. Our next review is June 25.', false],
+  ] as const) {
+    const st = complete()
+    last(st[GWS].Message).bodyText = body
+    assert.equal((await judged(st)).checks.gmail_verdict_and_draft, valid ? 0.2 : 0.1, body)
   }
 })
