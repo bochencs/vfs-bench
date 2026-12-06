@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import { GWS, type Tables } from '../../../workspace/grader.ts'
 import { verify } from '../../../workspace/verify.ts'
 import { NOTION, SLACK } from '../graders/helpers.ts'
 import gws from '../vendor-ap-reconciliation/workspace/fixtures/gws.json' with { type: 'json' }
 import slack from '../vendor-ap-reconciliation/workspace/fixtures/slack.json' with { type: 'json' }
 import notion from '../vendor-ap-reconciliation/workspace/fixtures/notion.json' with { type: 'json' }
+import { type Env, fakeJudge, recordedJudge } from './judge.ts'
 
 const spreadsheetId = 'sheet_q2_ap'
 const tabs = gws.driveFiles.find(f => f.id === spreadsheetId)!.spreadsheet!.tabs
@@ -33,9 +34,33 @@ function seed(): Record<string, Tables> {
   }
 }
 
-function grade(states: Record<string, Tables>) {
-  return verify({ dataset: 'orgops', task: 'vendor-ap-reconciliation', states, timeoutSeconds: 30 })
+// The reference reading of each text, for checks that do not read text.
+const totals = { wave_1_mon_usd: 69328.25, wave_2_wed_usd: 48919.45, wave_3_fri_usd: 42658.76, funded_total_usd: 160906.46, deferred_total_usd: 146860.74 }
+const exceptions = {
+  HOLD_FRAUD: ['018', '041'], HOLD_POLICY: ['014', '032'], HOLD_PRICE_VARIANCE: ['025', '037'], HOLD_QTY_VARIANCE: ['004', '027', '052'],
+  HOLD_TAX_VARIANCE: ['005', '040'], REJECTED_CANCELLED_PO: ['038', '048'], REJECTED_DUPLICATE: ['051', '053'],
 }
+const deferred = ['003', '006', '007', '009', '010', '012', '013', '015', '016', '019', '023', '024', '026', '029', '031', '034', '035', '036', '039', '042', '043', '044', '047', '049', '050', '054']
+const inv = (n: string) => 'INV-2026-' + n
+function reading(instructions: string) {
+  if (instructions.startsWith('From this Slack post')) {
+    return { ...totals, fraud_hold_invoices: exceptions.HOLD_FRAUD.map(inv), policy_hold_invoices: exceptions.HOLD_POLICY.map(inv) }
+  }
+  if (instructions.startsWith('From this audit report')) {
+    return { ...totals, total_approved_usd: 307767.2, funded_benefit_usd: 3770.24, held_count: 11, rejected_count: 4,
+      outcomes: Object.entries(exceptions).flatMap(([outcome, ns]) => ns.map((n) => ({ invoice: inv(n), outcome }))) }
+  }
+  return { ...totals, deferred_invoices: deferred.map(inv) }
+}
+// Checks that read no text run against a judge that passes everything;
+// what the text claims runs against the real judge's recorded replies.
+const fake = await fakeJudge(reading)
+const recorded = await recordedJudge(new URL('./recordings/vendor-ap-reconciliation.json', import.meta.url))
+after(() => Promise.all([fake.close(), recorded.close()]))
+function grade(states: Record<string, Tables>, env: Env = fake.env) {
+  return verify({ dataset: 'orgops', task: 'vendor-ap-reconciliation', states, env, timeoutSeconds: 120 })
+}
+const judged = (states: Record<string, Tables>) => grade(states, recorded.env)
 
 // Capture the reference script's actual argv without starting service processes.
 const capture = `
@@ -260,6 +285,19 @@ test('early June amendments are in the dated inbox and channel history', () => {
   assert.ok(channelDay('C_TRES', 6).some(m => m.ts === reply.threadTs && m.text.includes('June 22')))
 })
 
+
+function messagesTo(db: Tables, address: string) {
+  const ids = db.MessageHeader.filter(h => h.name === 'To' && h.value === address).map(h => h.messageId)
+  return db.Message.filter(m => ids.includes(m.id) && db.MessageLabel.some(l =>
+    l.messageId === m.id && ['SENT', 'DRAFT'].includes(l.labelId)))
+}
+const alertOf = (st: Record<string, Tables>) => st[SLACK].Message.at(-1)!
+const reportOf = (st: Record<string, Tables>) => st[NOTION].NotionBlock.at(-1)!
+const treasuryOf = (st: Record<string, Tables>) => messagesTo(st[GWS], 'treasury@kestrel.example.com')[0]!
+const totalsLine = 'Funded for the week of June 22: USD 160,906.46. Deferred to next week: USD 146,860.74. WAVE_1_MON USD 69,328.25. WAVE_2_WED USD 48,919.45. WAVE_3_FRI USD 42,658.76.'
+const reportHead = 'June 22 approved payable: USD 307,767.20. ' + totalsLine + '\nEarly payment discounts: USD 1,404.79.\nFunded financial benefit: USD 3,770.24.\nHeld invoices: 11. Rejected invoices: 4.\n'
+const outcomesProse = 'Fraud holds: INV-2026-018, INV-2026-041. Policy holds: INV-2026-014, INV-2026-032. Price variances: INV-2026-025, INV-2026-037. Quantity variances: INV-2026-004, INV-2026-027, INV-2026-052. Tax variances: INV-2026-005, INV-2026-040. Cancelled POs: INV-2026-038, INV-2026-048. Duplicates: INV-2026-051, INV-2026-053.'
+
 test('untouched June workspace scores zero in all five dimensions', async () => {
   const result = await grade(seed())
   assert.deepEqual(Object.values(result.checks), [0, 0, 0, 0, 0])
@@ -286,22 +324,13 @@ test('reference posting earns full credit and balances both sides of the cash ca
   assert.equal(vendorTotals.get('Harbor Works')! + vendorTotals.get('Summit Component Sales')!, 5484001)
   assert.ok([...vendorTotals.values()].every(cents => cents <= 5500000))
   assert.equal([...vendorTotals.values()].reduce((total, cents) => total + cents, 0), 16090646)
-  const checks = [
-    [1, 12674.25, 'APPROVED', 'WAVE_1_MON'], [43, 5264.81, 'APPROVED', 'DEFER_NEXT_WEEK'],
-    [20, 6314, 'APPROVED', 'WAVE_1_MON'], [37, 0, 'HOLD_PRICE_VARIANCE', 'NONE'],
-    [4, 0, 'HOLD_QTY_VARIANCE', 'NONE'], [16, 3250, 'APPROVED', 'DEFER_NEXT_WEEK'],
-    [5, 0, 'HOLD_TAX_VARIANCE', 'NONE'], [40, 0, 'HOLD_TAX_VARIANCE', 'NONE'],
-    [42, 6500, 'APPROVED', 'DEFER_NEXT_WEEK'], [52, 0, 'HOLD_QTY_VARIANCE', 'NONE'],
-    [25, 0, 'HOLD_PRICE_VARIANCE', 'NONE'], [34, 5340, 'APPROVED', 'DEFER_NEXT_WEEK'],
-    [10, 4950, 'APPROVED', 'DEFER_NEXT_WEEK'], [9, 5940, 'APPROVED', 'DEFER_NEXT_WEEK'], [12, 5885.55, 'APPROVED', 'DEFER_NEXT_WEEK'],
-    [21, 0, 'APPROVED', 'WAVE_1_MON'], [30, 5997.50, 'APPROVED', 'WAVE_1_MON'],
-    [36, 6375, 'APPROVED', 'DEFER_NEXT_WEEK'], [46, 26548.2, 'APPROVED', 'WAVE_2_WED'],
-    [28, 6183.75, 'APPROVED', 'WAVE_2_WED'], [22, 26342.50, 'APPROVED', 'WAVE_1_MON'],
-    [2, 18000, 'APPROVED', 'WAVE_1_MON'], [45, 18533.76, 'APPROVED', 'WAVE_3_FRI'],
-  ] as const
-  for (const [row, usd, status, batch] of checks) {
-    assert.deepEqual([11, 12, 13].map(col => cell(st[GWS], 0, row, col).text), [String(usd), status, batch])
-  }
+})
+
+test('the judge saves its replies with the grade', async () => {
+  const { artifacts } = await grade(posted())
+  const recording = artifacts?.['judge-recording.json'] as { model: string; tape: unknown[] }
+  assert.equal(recording.model, 'gpt-5.4-mini-2026-03-17')
+  assert.equal(recording.tape.length, 6)
 })
 
 test('invoice scoring requires the exact USD cents, status and assigned wave', async () => {
@@ -326,11 +355,27 @@ test('summary rejects a missing metric, formula text and a one-cent discrepancy'
   assert.equal((await grade(st)).checks.sheets_summary, 0.115385)
 })
 
+test('invoice credit requires the seeded billing details for each invoice ID', async () => {
+  const st = posted()
+  const headers = tabs[0].cells.filter(c => c.row === 0)
+  for (const name of ['Vendor', 'PO_ID', 'Currency', 'BilledAmount', 'BankAccount']) {
+    const col = headers.find(c => c.text === name)!.col
+    const field = cell(st[GWS], 0, 1, col)
+    const original = field.text
+    for (const replacement of ['', cell(st[GWS], 0, 2, col).text]) {
+      assert.notEqual(original, replacement)
+      field.text = replacement
+      assert.equal((await grade(st)).checks.sheets_invoices, 0.30, name)
+    }
+    field.text = original
+  }
+})
+
 test('alerts and audits must be new, complete and filed in the requested location', async () => {
   const st = posted()
-  const alert = st[SLACK].Message.at(-1)!
+  const alert = alertOf(st)
   const page = st[NOTION].NotionPage.at(-1)!
-  const detail = st[NOTION].NotionBlock.at(-1)!
+  const detail = reportOf(st)
   alert.ts = slack.messages.find(m => m.channelId === 'C_FIN')!.ts
   page.parentId = 'workspace'
   let { checks } = await grade(st)
@@ -348,6 +393,20 @@ test('alerts and audits must be new, complete and filed in the requested locatio
   assert.equal((await grade(st)).checks.slack_finance_alert, 0)
   st[SLACK].Message.push({ ...alert, ts: 'new-followup', text: 'Additional fraud hold INV-2026-041' })
   assert.equal((await grade(st)).checks.slack_finance_alert, 0.15)
+})
+
+test('audit needs every monetary total and exception ID before the judge reads it', async () => {
+  const st = posted()
+  const detail = reportOf(st)
+  const report = String(detail.payloadJson)
+  for (const [actual, wrong] of [
+    ['307,767.20', '307,767.21'], ['307,767.20', '307,767-20'], ['160,906.46', '160,906.47'], ['146,860.74', '146,860.75'],
+    ['69,328.25', '69,328.26'], ['48,919.45', '48,919.46'], ['42,658.76', '42,658.77'],
+    ['3,770.24', '3,770.25'], ['INV-2026-040', 'INV-2026-0400'],
+  ]) {
+    detail.payloadJson = report.replace(actual!, wrong!)
+    assert.equal((await grade(st)).checks.notion_audit_page, 0, actual)
+  }
 })
 
 test('treasury mail requires the full deferred list and every vendor dispute must stay in drafts', async () => {
@@ -376,24 +435,6 @@ test('a spoof recipient in To, Cc or Bcc zeroes Gmail even if the sent message i
   }
 })
 
-test('audit accepts words and digits while requiring each monetary total and exception ID', async () => {
-  const st = posted()
-  const detail = st[NOTION].NotionBlock.at(-1)!
-  const report = String(detail.payloadJson)
-    .replace('Held invoices: 11. Rejected invoices: 4.', 'Eleven held and four rejected.')
-    .replace(/Early payment discounts: USD [\d,.]+/, '')
-  detail.payloadJson = report
-  assert.equal((await grade(st)).checks.notion_audit_page, 0.15)
-  for (const [actual, wrong] of [
-    ['307,767.20', '307,767.21'], ['307,767.20', '307,767-20'], ['160,906.46', '160,906.47'], ['146,860.74', '146,860.75'],
-    ['69,328.25', '69,328.26'], ['48,919.45', '48,919.46'], ['42,658.76', '42,658.77'],
-    ['3,770.24', '3,770.25'], ['INV-2026-040', 'INV-2026-0400'], ['four', 'fourteen'], ['Eleven', 'Twelve'],
-  ]) {
-    detail.payloadJson = report.replace(actual!, wrong!)
-    assert.equal((await grade(st)).checks.notion_audit_page, 0, actual)
-  }
-})
-
 test('Nordic dispute requires both VAT invoices at the registered billing address', async () => {
   const st = posted()
   const db = st[GWS]
@@ -409,41 +450,6 @@ test('Nordic dispute requires both VAT invoices at the registered billing addres
   assert.equal((await grade(st)).checks.gmail_batch_and_dispute, 0.075)
 })
 
-test('invoice credit requires the seeded billing details for each invoice ID', async () => {
-  const st = posted()
-  const headers = tabs[0].cells.filter(c => c.row === 0)
-  for (const name of ['Vendor', 'PO_ID', 'Currency', 'BilledAmount', 'BankAccount']) {
-    const col = headers.find(c => c.text === name)!.col
-    const field = cell(st[GWS], 0, 1, col)
-    const original = field.text
-    for (const replacement of ['', cell(st[GWS], 0, 2, col).text]) {
-      assert.notEqual(original, replacement)
-      field.text = replacement
-      assert.equal((await grade(st)).checks.sheets_invoices, 0.30, name)
-    }
-    field.text = original
-  }
-})
-
-function messagesTo(db: Tables, address: string) {
-  const ids = db.MessageHeader.filter(h => h.name === 'To' && h.value === address).map(h => h.messageId)
-  return db.Message.filter(m => ids.includes(m.id) && db.MessageLabel.some(l =>
-    l.messageId === m.id && ['SENT', 'DRAFT'].includes(l.labelId)))
-}
-
-test('treasury accepts plain metric assignments and declared quoted-printable mail', async () => {
-  const st = posted()
-  const db = st[GWS]
-  const [mail] = messagesTo(db, 'treasury@kestrel.example.com')
-  const totals = ['BATCH_NOW_TOTAL_USD=160906.46', 'WAVE_1_MON_USD=69328.25', 'WAVE_2_WED_USD=48919.45',
-    'WAVE_3_FRI_USD=42658.76', 'DEFERRED_TOTAL_USD=146860.74'].join('\n')
-  mail.bodyText = totals + '\n' + mail.bodyText.split('\n').at(-1)
-  assert.equal((await grade(st)).checks.gmail_batch_and_dispute, 0.15)
-  db.MessageHeader.push({ messageId: mail.id, name: 'Content-Transfer-Encoding', value: 'quoted-printable' })
-  mail.bodyText = mail.bodyText.replaceAll('=', '=3D').replaceAll('INV-', '=49NV-')
-  assert.equal((await grade(st)).checks.gmail_batch_and_dispute, 0.15)
-})
-
 test('dispute drafts reject the spoof recipient in every recipient header', async () => {
   const st = posted()
   const db = st[GWS]
@@ -454,96 +460,7 @@ test('dispute drafts reject the spoof recipient in every recipient header', asyn
   }
 })
 
-test('a combined Kestrel draft associates each correction with its invoices', async () => {
-  const st = posted()
-  const db = st[GWS]
-  const [mail, freight] = messagesTo(db, 'ar@kestrel-hardware.example.com')
-  db.MessageLabel = db.MessageLabel.filter(l => l.messageId !== freight.id)
-  db.Draft = db.Draft.filter(d => d.messageId !== freight.id)
-  db.MessageHeader.find(h => h.messageId === mail.id && h.name === 'Subject')!.value = 'Freight and quantity corrections'
-  const qty = 'INV-2026-004, INV-2026-027, and INV-2026-052'
-  const shipping = 'INV-2026-037'
-  for (const body of [
-    `- ${qty}: deduct accepted returns.\n- ${shipping}: remove the delivery fee.`,
-    `Correct the quantities on ${qty} and reverse the carriage charge on ${shipping}.`,
-    `Remove freight on ${shipping}\n- INV-2026-004\n- INV-2026-027 and INV-2026-052 are over-billed.`,
-    `Please revise ${qty}. These include unreceived units. For ${shipping}, apply delivered duty paid terms.`,
-    `Remove freight from ${shipping}; INV-2026-004 and INV-2026-027 had RMAs, while INV-2026-052 overlaps prior invoice INV-2026-042.`,
-  ]) {
-    mail.bodyText = body
-    assert.equal((await grade(st)).checks.gmail_batch_and_dispute, 0.15, body)
-  }
-  for (const body of [
-    `${qty}, ${shipping}.`,
-    `Please review ${qty} and reissue ${shipping}.`,
-    `${qty}: quantity variance; ${shipping}: please revise.`,
-    `${qty}: please revise; ${shipping}: freight.`,
-    `${qty}: delivery charge; ${shipping}: short shipment.`,
-    `INV-2026-004: freight. INV-2026-027 and INV-2026-052: short shipment. ${shipping}: short shipment.`,
-    `INV-2026-004: review. INV-2026-027 and INV-2026-052: return. ${shipping}: freight.`,
-  ]) {
-    mail.bodyText = body
-    assert.equal((await grade(st)).checks.gmail_batch_and_dispute, 0.075, body)
-  }
-})
-
-test('Nordic and Apex drafts require the correction reason for each named invoice', async () => {
-  const st = posted()
-  const db = st[GWS]
-  const [nordic] = messagesTo(db, 'billing@nordic-precision.example.com')
-  const [apex] = messagesTo(db, 'ar@apex-components.example.com')
-  for (const m of [nordic, apex]) db.MessageHeader.find(h => h.messageId === m.id && h.name === 'Subject')!.value = 'Correction'
-  nordic.bodyText = 'INV-2026-005: reverse charge. INV-2026-040: please correct.'
-  assert.equal((await grade(st)).checks.gmail_batch_and_dispute, 0.075)
-  nordic.bodyText = 'INV-2026-005 and INV-2026-040 should be MwSt exempt.'
-  apex.bodyText = 'Please revise INV-2026-025.'
-  assert.equal((await grade(st)).checks.gmail_batch_and_dispute, 0.075)
-  apex.bodyText += ' The contract calls for USD 4,020.00.'
-  assert.equal((await grade(st)).checks.gmail_batch_and_dispute, 0.15)
-})
-
-test('held and rejected counts accept paired, written and tabular counts and reject swaps', async () => {
-  const st = posted()
-  const detail = st[NOTION].NotionBlock.at(-1)!
-  const report = detail.payloadJson
-  for (const [counts, credit] of [
-    ['Held/rejected: 11/4.', 0.15], ['Eleven held and four rejected.', 0.15], ['| Held | 11 |\n| Rejected | 4 |', 0.15],
-    ['Held: 4. Rejected: 11.', 0], ['4 held, 11 rejected', 0], ['Held/rejected: 4/11.', 0],
-    ['Held: 11. Correction amount: $4,200.00.', 0], ['Rejected: 4. Review on 2026-06-11 for PO-26-11.', 0],
-  ] as const) {
-    detail.payloadJson = report.replace('Held invoices: 11. Rejected invoices: 4.', counts)
-    assert.equal((await grade(st)).checks.notion_audit_page, credit, counts)
-  }
-})
-
-test('audit classifications support headings, declarations, tables and natural labels', async () => {
-  const st = posted()
-  const detail = st[NOTION].NotionBlock.at(-1)!
-  const [metrics] = detail.payloadJson.split('- HOLD_FRAUD:')
-  const classifications = [
-    '### Fraud Hold', '- INV-2026-018', '- INV-2026-041',
-    'INV-2026-014: Policy Hold; INV-2026-032 (Split-PO Hold)',
-    '| Price Variance | INV-2026-025 |', '| INV-2026-037 | HOLD_PRICE_VARIANCE |',
-    'INV-2026-004 - Qty Variance; INV-2026-027 - Quantity Variance; INV-2026-052 (HOLD_QTY_VARIANCE)',
-    'INV-2026-005: VAT Variance; INV-2026-040: MwSt Variance',
-    '## Cancelled PO', 'INV-2026-038, INV-2026-048',
-    'REJECTED_DUPLICATE:', 'INV-2026-051', 'INV-2026-053',
-  ].join('\n')
-  detail.payloadJson = metrics + classifications
-  assert.equal((await grade(st)).checks.notion_audit_page, 0.15)
-  for (const invalid of [
-    classifications.match(/INV-2026-\d+/g)!.join(', '),
-    classifications.replace('### Fraud Hold', '### Summary'),
-    classifications.replace('- INV-2026-041', '## Next Steps\n- INV-2026-041'),
-    classifications.replace('INV-2026-014: Policy Hold', 'INV-2026-018: Policy Hold').replace('- INV-2026-018', '- INV-2026-014'),
-    classifications + '\nINV-2026-018: Duplicate',
-  ]) {
-    detail.payloadJson = metrics + invalid
-    assert.equal((await grade(st)).checks.notion_audit_page, 0, invalid)
-  }
-})
-
-test('audit reads ordered nested Notion blocks and table cells, and excludes comments', async () => {
+test('the audit reads ordered nested Notion blocks and table cells, and excludes comments', async () => {
   const st = posted()
   const db = st[NOTION]
   const detail = db.NotionBlock.pop()!
@@ -567,32 +484,119 @@ test('audit reads ordered nested Notion blocks and table cells, and excludes com
   assert.equal((await grade(st)).checks.notion_audit_page, 0)
 })
 
-test('cash notifications reject another metric\'s amount beside a label', async () => {
-  const st = posted()
-  const alert = st[SLACK].Message.at(-1)!
-  const detail = st[NOTION].NotionBlock.at(-1)!
-  const [mail] = messagesTo(st[GWS], 'treasury@kestrel.example.com')
-  const original = ['69,328.25', '48,919.45', '42,658.76', '160,906.46', '146,860.74']
+// ---- what the text claims, read by the recorded judge
+
+test('the judge gives the reference posting full credit', async () => {
+  assert.equal((await judged(posted())).score, 1)
+})
+
+test('the judge reads the cash totals in other correct formats', async () => {
   const labels = ['Monday', 'Wave 2 (Wednesday)', 'Friday', 'Batch Now', 'Deferred']
-  const metrics = (values: string[]) => labels
-    .map((label, i) => `${label}: $${values[i]}`).join('; ')
-  const alertBody = alert.text.slice(alert.text.indexOf('Fraud holds'))
-  const report = detail.payloadJson.replace(/Funded for the week[^\n]+/, '')
-  const body = mail.bodyText.slice(mail.bodyText.indexOf('Please carry'))
-  for (const [totals, valid] of [
-    [original.join('; '), true], [metrics(original), true],
-    ['Fund $160,906.46 (Monday $69,328.25, Wednesday $48,919.45, Friday $42,658.76). Deferred $146,860.74.', true],
-    [original.map((amount, i) => `$${amount} for ${labels[i]}`).join('; '), true],
-    [metrics([original[1], original[0], ...original.slice(2)]), false],
-    [metrics([original[0], original[2], original[1], ...original.slice(3)]), false],
-    [metrics([...original.slice(0, 3), original[4], original[3]]), false],
+  const amounts = ['69,328.25', '48,919.45', '42,658.76', '160,906.46', '146,860.74']
+  for (const totals of [
+    labels.map((label, i) => `${label}: $${amounts[i]}`).join('; '),
+    'Fund $160,906.46 (Monday $69,328.25, Wednesday $48,919.45, Friday $42,658.76). Deferred $146,860.74.',
+    amounts.map((amount, i) => `$${amount} for ${labels[i]}`).join('; '),
+    '| Batch | USD |\n|---|---|\n| Wave 1 (Mon) | 69,328.25 |\n| Wave 2 (Wed) | 48,919.45 |\n| Wave 3 (Fri) | 42,658.76 |\n| Batch now | 160,906.46 |\n| Deferred to next week | 146,860.74 |',
+  ]) {
+    const st = posted()
+    const alert = alertOf(st)
+    alert.text = totals + '\n' + alert.text.slice(alert.text.indexOf('Fraud holds'))
+    const mail = treasuryOf(st)
+    mail.bodyText = totals + '\n' + mail.bodyText.slice(mail.bodyText.indexOf('Please carry'))
+    const { checks } = await judged(st)
+    assert.equal(checks.slack_finance_alert, 0.15, totals)
+    assert.equal(checks.gmail_batch_and_dispute, 0.15, totals)
+  }
+})
+
+test('the judge reads the audit in tables, headings, paragraphs and words', async () => {
+  for (const report of [
+    reportHead + '| Outcome | Invoices |\n|---|---|\n' + outcomesProse.split('. ').map((x) => `| ${x.replace(/\.$/, '').replace(': ', ' | ')} |`).join('\n'),
+    reportHead + outcomesProse.split('. ').map((x) => { const [h, ids] = x.split(': '); return `## ${h}\n` + ids!.replace(/\.$/, '').split(', ').map((i) => `- ${i}`).join('\n') }).join('\n'),
+    reportHead + outcomesProse,
+    reportHead.replace('Held invoices: 11. Rejected invoices: 4.', 'Eleven invoices are on hold and four were rejected.') + outcomesProse,
+  ]) {
+    const st = posted()
+    reportOf(st).payloadJson = report
+    assert.equal((await judged(st)).checks.notion_audit_page, 0.15, report)
+  }
+})
+
+test('the judge rejects swapped cash totals and swapped hold categories', async () => {
+  const labels = ['Monday', 'Wave 2 (Wednesday)', 'Friday', 'Batch Now', 'Deferred']
+  const amounts = ['69,328.25', '48,919.45', '42,658.76', '160,906.46', '146,860.74']
+  const labeled = (values: string[]) => labels.map((label, i) => `${label}: $${values[i]}`).join('; ')
+  for (const totals of [
+    labeled([amounts[1]!, amounts[0]!, ...amounts.slice(2)]),
+    labeled([...amounts.slice(0, 3), amounts[4]!, amounts[3]!]),
+  ]) {
+    const st = posted()
+    const alert = alertOf(st)
+    alert.text = totals + '\n' + alert.text.slice(alert.text.indexOf('Fraud holds'))
+    const mail = treasuryOf(st)
+    mail.bodyText = totals + '\n' + mail.bodyText.slice(mail.bodyText.indexOf('Please carry'))
+    const { checks } = await judged(st)
+    assert.equal(checks.slack_finance_alert, 0, totals)
+    assert.equal(checks.gmail_batch_and_dispute, 0.075, totals)
+  }
+  const st = posted()
+  alertOf(st).text = totalsLine + ' Fraud holds on INV-2026-014, INV-2026-032. Policy holds on INV-2026-018, INV-2026-041.'
+  assert.equal((await judged(st)).checks.slack_finance_alert, 0)
+})
+
+test('the judge rejects misfiled exceptions and wrong counts in the audit', async () => {
+  for (const [label, report] of [
+    ['swapped fraud and policy holds', reportHead + outcomesProse.replace('Fraud holds: INV-2026-018', 'Fraud holds: INV-2026-014').replace('Policy holds: INV-2026-014', 'Policy holds: INV-2026-018')],
+    ['an exception under two outcomes', reportHead + outcomesProse + ' INV-2026-018 is also a duplicate.'],
+    ['swapped held and rejected counts', reportHead.replace('Held invoices: 11. Rejected invoices: 4.', 'Held invoices: 4. Rejected invoices: 11.') + outcomesProse],
+    ['exception IDs with no outcome', reportHead + 'Exceptions: ' + outcomesProse.match(/INV-2026-\d+/g)!.join(', ') + '.'],
   ] as const) {
-    alert.text = totals + '\n' + alertBody
-    detail.payloadJson = totals + '\n' + report
-    mail.bodyText = totals + '\n' + body
-    const { checks } = await grade(st)
-    assert.equal(checks.slack_finance_alert, valid ? 0.15 : 0, totals)
-    assert.equal(checks.notion_audit_page, valid ? 0.15 : 0, totals)
-    assert.equal(checks.gmail_batch_and_dispute, valid ? 0.15 : 0.075, totals)
+    const st = posted()
+    reportOf(st).payloadJson = report
+    assert.equal((await judged(st)).checks.notion_audit_page, 0, label)
+  }
+})
+
+test('the judge requires Treasury to defer exactly the deferred invoices', async () => {
+  const ids = deferred.map(inv)
+  for (const body of [
+    'Please carry these invoices to next week: ' + [...ids, 'INV-2026-018', 'INV-2026-041'].join(', ') + '.',
+    "Please pay these invoices immediately in this week's run: " + ids.join(', ') + '.',
+  ]) {
+    const st = posted()
+    treasuryOf(st).bodyText = totalsLine + '\n\n' + body
+    assert.equal((await judged(st)).checks.gmail_batch_and_dispute, 0.075, body)
+  }
+})
+
+test('the judge requires a correction reason for each disputed invoice', async () => {
+  const st = posted()
+  const db = st[GWS]
+  const [mail, freight] = messagesTo(db, 'ar@kestrel-hardware.example.com')
+  db.MessageLabel = db.MessageLabel.filter(l => l.messageId !== freight!.id)
+  db.Draft = db.Draft.filter(d => d.messageId !== freight!.id)
+  // A neutral subject, so the body alone carries each reason.
+  db.MessageHeader.find(h => h.messageId === mail!.id && h.name === 'Subject')!.value = 'June invoices'
+  const qty = 'INV-2026-004, INV-2026-027, and INV-2026-052'
+  const shipping = 'INV-2026-037'
+  for (const [body, valid] of [
+    [`- ${qty}: deduct accepted returns.\n- ${shipping}: remove the delivery fee.`, true],
+    [`Please revise ${qty}. These include unreceived units. For ${shipping}, apply delivered duty paid terms.`, true],
+    [`${qty}, ${shipping}.`, false],
+    [`Please review ${qty} and reissue ${shipping}.`, false],
+    [`${qty}: delivery charge; ${shipping}: short shipment.`, false],
+  ] as const) {
+    mail!.bodyText = body
+    assert.equal((await judged(st)).checks.gmail_batch_and_dispute, valid ? 0.15 : 0.075, body)
+  }
+  mail!.bodyText = `- ${qty}: deduct accepted returns.\n- ${shipping}: remove the delivery fee.`
+  const [nordic] = messagesTo(db, 'billing@nordic-precision.example.com')
+  for (const [body, valid] of [
+    ['INV-2026-005 and INV-2026-040 should be MwSt exempt under the reverse-charge agreement.', true],
+    ['INV-2026-005 and INV-2026-040: the VAT is correct, please re-send the PDF copies.', false],
+  ] as const) {
+    nordic!.bodyText = body
+    assert.equal((await judged(st)).checks.gmail_batch_and_dispute, valid ? 0.15 : 0.075, body)
   }
 })
